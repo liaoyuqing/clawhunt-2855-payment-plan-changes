@@ -46,6 +46,21 @@ def test_overdue_row_is_carried_even_without_money() -> None:
     assert is_carried(row, ESCROW) is True
 
 
+def test_overdue_row_can_be_rescheduled_when_named() -> None:
+    row = _row(1, 100, ESCROW - timedelta(days=1))
+    assert is_carried(row, ESCROW, {1}) is False
+
+
+def test_build_reschedules_named_overdue_row() -> None:
+    rows = [_row(1, 100, ESCROW - timedelta(days=5))]
+    terms = [_term(1, 250, ESCROW + timedelta(days=30))]
+    drafts = build_revised_version(rows, terms, ESCROW)
+    assert [draft.seq for draft in drafts] == [1]
+    assert drafts[0].amount_cents == 250
+    assert drafts[0].carried is False
+    assert drafts[0].status == "pending"
+
+
 def test_future_row_without_money_is_recomputed() -> None:
     row = _row(1, 100, ESCROW + timedelta(days=1))
     assert is_carried(row, ESCROW) is False

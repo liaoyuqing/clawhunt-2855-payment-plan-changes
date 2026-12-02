@@ -24,8 +24,8 @@ app/
   services/events.py      事务性 outbox
   api/finance.py          三个写接口 + 三个只读接口
 alembic/versions/0001_payment_plan_change_versioning.py  初始迁移（可升降）
-tests/                    真 PostgreSQL 16 用例（45 条，含 HTTP 层）
-tests/offline/            无库纯函数与校验用例（22 条）
+tests/                    真 PostgreSQL 16 用例（46 条，含 HTTP 层）
+tests/offline/            无库纯函数与校验用例（24 条）
 scripts/record_checks.py  逐条执行命令并把真实输出写入 docs/checks/
 docs/checks/              机器可读证据（含 exit_code 与末行）
 ```
@@ -67,8 +67,8 @@ uvicorn app.main:create_app --factory
 ## 测试
 
 ```
-pytest tests/offline -q     # 22 passed，不需要数据库
-pytest tests -q             # 67 passed，需要 DATABASE_URL 指向真实 PostgreSQL 16
+pytest tests/offline -q     # 24 passed，不需要数据库
+pytest tests -q             # 70 passed，需要 DATABASE_URL 指向真实 PostgreSQL 16
 ```
 
 fixture 先跑一次 `alembic upgrade head`，每个用例前 TRUNCATE 四张表，用例之间互不残留；
@@ -114,9 +114,11 @@ fixture 先跑一次 `alembic upgrade head`，每个用例前 TRUNCATE 四张表
 
 1. 已到账（`received_cents > 0`）或已开票（`invoiced_at` 非空）的分期原样迁入新版本，
    金额、状态、已收金额、开票时间、到期日全部不变，并记录 `carried_from_id` 指回旧行。
-2. 已过到期日但仍未收款的分期也原样保留：它是逾期应收，不是可重算的未来条款。
-3. 其余「未到期且未收款」的分期由 `new_terms` 重算；
-   seq 与保留行冲突、到期日早于今天、金额非正数都返回 422。
+2. 已过到期日但仍未收款的分期默认也原样保留：它是逾期应收，不是可重算的未来条款；
+   但若调用方在 `new_terms` 中**显式列出该 seq**，即视为重新排期，按新金额与新到期日写入，
+   且不再记录 `carried_from_id`（旧行作为历史留在上一版本）。
+3. 其余「未到期且未收款」的分期必须由 `new_terms` 重算；
+   seq 命中已到账/已开票行、到期日早于今天、金额非正数都返回 422。
 4. 旧计划置 `superseded`；`plan_change_logs` 记在旧计划 id 上，`after_json.new_plan_id` 指向新版本。
 
 ### terminate
@@ -149,10 +151,10 @@ fixture 先跑一次 `alembic upgrade head`，每个用例前 TRUNCATE 四张表
 
 | AC | 落点 | 用例 |
 | --- | --- | --- |
-| 1. 扩租生成 v2，已到账分期金额与状态不变 | `services/payment_plans.py` revise 分支 + `domain/versions.py` | `tests/test_revise.py`（15 条） |
+| 1. 扩租生成 v2，已到账分期金额与状态不变 | `services/payment_plans.py` revise 分支 + `domain/versions.py` | `tests/test_revise.py`（16 条） |
 | 2. 有到账记录时作废返回 409 | `services/payment_plans.py` void 分支 | `tests/test_void.py`（8 条） |
 | 3. 招商顾问调任一变更接口 403 | `auth.py` require_roles | `tests/test_auth.py`（11 条，含三条 consultant 节点） |
-| 4. 退租后未收分期 cancelled + 1 条事件 | terminate 分支 + `services/events.py` | `tests/test_terminate.py`（9 条） |
+| 4. 退租后未收分期 cancelled + 1 条事件 | terminate 分支 + `services/events.py` | `tests/test_terminate.py`（8 条） |
 
 ## 证据
 

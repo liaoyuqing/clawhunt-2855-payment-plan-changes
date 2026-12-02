@@ -121,6 +121,31 @@ def test_revision_keeps_overdue_installment_as_is(session):
     assert rows[2].amount_cents == 110000
 
 
+def test_revision_can_reschedule_overdue_installment_when_named(session):
+    plan = seed_plan(
+        session,
+        installments=[
+            {"seq": 1, "amount_cents": 90000, "due_date": TODAY - timedelta(days=7)},
+            {"seq": 2, "amount_cents": 90000, "due_date": TODAY + timedelta(days=40)},
+        ],
+    )
+    new_plan = _revise(
+        session,
+        plan.id,
+        revise_payload(
+            [
+                {"seq": 1, "amount_cents": 95000, "due_date": (TODAY + timedelta(days=15)).isoformat()},
+                {"seq": 2, "amount_cents": 90000, "due_date": (TODAY + timedelta(days=40)).isoformat()},
+            ]
+        ),
+    )
+    session.commit()
+    rows = {row.seq: row for row in _installments(session, new_plan.id)}
+    assert rows[1].amount_cents == 95000
+    assert rows[1].carried_from_id is None
+    assert rows[1].due_date == TODAY + timedelta(days=15)
+
+
 def test_revision_writes_change_log(session):
     plan = seed_plan(session)
     new_plan = _revise(session, plan.id, revise_payload())
@@ -147,7 +172,7 @@ def test_revision_rejects_new_terms_for_settled_seq(session):
         )
     session.rollback()
     assert excinfo.value.status_code == 422
-    assert "settled, invoiced or overdue" in excinfo.value.message
+    assert "settled or invoiced" in excinfo.value.message
 
 
 def test_revision_rejects_past_due_date(session):

@@ -1,6 +1,6 @@
 command: python -m alembic downgrade base
 cwd: <repo>
-started_at: 2026-12-02T23:12:32+0800
+started_at: 2026-12-02T23:51:04+0800
 exit_code: 0
 ------------------------------------------------------------------------
 

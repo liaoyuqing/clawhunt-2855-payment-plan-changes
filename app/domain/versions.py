@@ -39,18 +39,33 @@ def is_settled_or_invoiced(snapshot: InstallmentSnapshot) -> bool:
     return snapshot.received_cents > 0 or snapshot.invoiced_at is not None
 
 
-def is_carried(snapshot: InstallmentSnapshot, today: date) -> bool:
-    """Overdue rows stay as they are: they are receivables, not a schedule."""
-    return is_settled_or_invoiced(snapshot) or snapshot.due_date < today
+def is_carried(
+    snapshot: InstallmentSnapshot, today: date, rescheduled: Iterable[int] = ()
+) -> bool:
+    """Money that moved and issued invoices are frozen.
+
+    An overdue row is a receivable and therefore stays as it is, unless the
+    caller explicitly lists its seq in the new terms: rescheduling is the only
+    way an overdue row may be recalculated, and it keeps the amount accounted
+    for instead of silently dropping it.
+    """
+    if is_settled_or_invoiced(snapshot):
+        return True
+    if snapshot.due_date >= today:
+        return False
+    return snapshot.seq not in set(rescheduled)
 
 
 def split_carried(
-    snapshots: Iterable[InstallmentSnapshot], today: date
+    snapshots: Iterable[InstallmentSnapshot],
+    today: date,
+    rescheduled: Iterable[int] = (),
 ) -> tuple[list[InstallmentSnapshot], list[InstallmentSnapshot]]:
     carried: list[InstallmentSnapshot] = []
     recomputed: list[InstallmentSnapshot] = []
+    planned = set(rescheduled)
     for item in snapshots:
-        if is_carried(item, today):
+        if is_carried(item, today, planned):
             carried.append(item)
         else:
             recomputed.append(item)
@@ -66,14 +81,16 @@ def build_revised_version(
 
     Carried rows keep seq, amount, due date, status, received_cents and
     invoiced_at without any change. Every other row is replaced by the terms
-    supplied by the caller, which must only describe future, unpaid periods.
+    supplied by the caller, which must describe unpaid periods: rows that are
+    still in the future, plus any overdue row the caller names explicitly.
     """
-    carried, _recomputed = split_carried(snapshots, today)
+    requested_seqs = {term.seq for term in new_terms}
+    carried, _recomputed = split_carried(snapshots, today, requested_seqs)
     carried_seqs = {item.seq for item in carried}
     seen: set[int] = set()
     for term in new_terms:
         if term.seq in carried_seqs:
-            raise PlanValidation(f"installment seq {term.seq} is settled, invoiced or overdue and cannot be recalculated")
+            raise PlanValidation(f"installment seq {term.seq} is settled or invoiced and cannot be recalculated")
         if term.seq in seen:
             raise PlanValidation(f"installment seq {term.seq} appears twice in new terms")
         if term.amount_cents <= 0:
