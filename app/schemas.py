@@ -1,65 +1,44 @@
-"""Request and response payloads."""
+"""Request and response schemas."""
 
 from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-ChangeType = Literal["expand", "shrink", "repricing"]
 
-
-class NewInstallmentIn(BaseModel):
-    seq: int = Field(ge=1, le=240)
-    amount_cents: int = Field(gt=0, le=10**12)
+class InstallmentTerm(BaseModel):
+    seq: int = Field(gt=0)
+    amount_cents: int = Field(gt=0)
     due_date: date
 
 
-class NewTermsIn(BaseModel):
-    effective_date: date
-    installments: list[NewInstallmentIn] = Field(min_length=1, max_length=120)
-    note: str | None = Field(default=None, max_length=500)
-
-
 class ReviseRequest(BaseModel):
-    change_type: ChangeType
-    reason: str = Field(min_length=1, max_length=500)
-    new_terms: NewTermsIn
+    change_type: str = Field(pattern="^(expand|shrink|repricing)$")
+    reason: str = Field(min_length=3, max_length=512)
+    effective_date: date
+    new_terms: list[InstallmentTerm] = Field(min_length=1)
+    terms: dict | None = None
 
-    @field_validator("reason")
+    @field_validator("new_terms")
     @classmethod
-    def _reason_stripped(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("reason must not be blank")
-        return cleaned
+    def _unique_seq(cls, value: list[InstallmentTerm]) -> list[InstallmentTerm]:
+        seen = set()
+        for item in value:
+            if item.seq in seen:
+                raise ValueError("seq " + str(item.seq) + " appears twice")
+            seen.add(item.seq)
+        return value
 
 
 class TerminateRequest(BaseModel):
     termination_date: date
-    reason: str = Field(min_length=1, max_length=500)
-
-    @field_validator("reason")
-    @classmethod
-    def _reason_stripped(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("reason must not be blank")
-        return cleaned
+    reason: str = Field(min_length=3, max_length=512)
 
 
 class VoidRequest(BaseModel):
-    reason: str = Field(min_length=1, max_length=500)
-
-    @field_validator("reason")
-    @classmethod
-    def _reason_stripped(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("reason must not be blank")
-        return cleaned
+    reason: str = Field(min_length=3, max_length=512)
 
 
 class InstallmentOut(BaseModel):
@@ -88,7 +67,7 @@ class PlanOut(BaseModel):
     change_type: str | None
     effective_date: date | None
     currency: str
-    terms: dict | None
+    terms: dict
     installments: list[InstallmentOut]
 
 
@@ -99,12 +78,7 @@ class ChangeLogOut(BaseModel):
     plan_id: uuid.UUID
     change_type: str
     reason: str
-    operator_id: str
+    operator_id: uuid.UUID
     operator_role: str
     before_json: dict
     after_json: dict
-    created_at: datetime
-
-
-class ErrorOut(BaseModel):
-    detail: dict

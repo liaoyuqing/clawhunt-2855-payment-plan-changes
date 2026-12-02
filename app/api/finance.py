@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import READ_ROLES, WRITE_ROLES, Principal, get_org_id, require_roles
 from app.errors import PlanRuleError
-from app.models import PlanChangeLog
+from app.models import PaymentPlan, PlanChangeLog
 from app.schemas import ChangeLogOut, PlanOut, ReviseRequest, TerminateRequest, VoidRequest
 from app.services.payment_plans import (
     PlanNotFound,
@@ -85,7 +85,7 @@ def terminate_endpoint(
     return TerminateResponse(
         plan=PlanOut.model_validate(outcome.plan),
         cancelled_installments=outcome.cancelled_count,
-        deposit_cents=outcome.rereleased_deposit_cents,
+        deposit_cents=outcome.deposit_cents,
         deposit_release_event_id=outcome.event_id,
     )
 
@@ -114,15 +114,45 @@ def get_plan_endpoint(
 ) -> PlanOut:
     from app.models import PaymentPlan
 
-    statement = select(PaymentPlan).where(
-        PaymentPlan.id == plan_id,
-        PaymentPlan.org_id == org_id,
-        PaymentPlan.deleted_at.is_(None),
-    )
-    plan = session.execute(statement).scalar_one_or_none()
+    plan = session.execute(
+        select(PaymentPlan).where(
+            PaymentPlan.id == plan_id,
+            PaymentPlan.org_id == org_id,
+            PaymentPlan.deleted_at.is_(None),
+        )
+    ).scalar_one_or_none()
     if plan is None:
         raise _http_error(PlanNotFound("payment plan " + str(plan_id) + " was not found"))
     return PlanOut.model_validate(plan)
+
+
+@router.get("/{plan_id}/installments", response_model=list)
+def list_installments_endpoint(
+    plan_id: uuid.UUID,
+    principal: Principal = Depends(require_roles(*READ_ROLES)),
+    org_id: uuid.UUID = Depends(get_org_id),
+    session: Session = Depends(get_session),
+):
+    plan = session.execute(
+        select(PaymentPlan).where(
+            PaymentPlan.id == plan_id,
+            PaymentPlan.org_id == org_id,
+            PaymentPlan.deleted_at.is_(None),
+        )
+    ).scalar_one_or_none()
+    if plan is None:
+        raise _http_error(PlanNotFound("payment plan " + str(plan_id) + " was not found"))
+    rows = live_installments(session, plan_id)
+    return [
+        {
+            "seq": row.seq,
+            "amount_cents": row.amount_cents,
+            "due_date": row.due_date.isoformat(),
+            "status": row.status,
+            "received_cents": row.received_cents,
+        }
+        for row in rows
+    ]
 
 
 @router.get("/{plan_id}/change-logs", response_model=ChangeLogList)

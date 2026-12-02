@@ -1,9 +1,4 @@
-"""Payment plan revision, termination and void transitions.
-
-All three transitions take a row level lock on the plan (SELECT ... FOR UPDATE)
-so two concurrent requests serialise instead of double emitting an event or
-producing two competing versions.
-"""
+"""Payment plan revision, early termination and void."""
 
 from __future__ import annotations
 
@@ -11,27 +6,20 @@ import uuid
 from dataclasses import dataclass
 from datetime import date
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth import Principal
-from app.domain.snapshots import plan_snapshot, to_snapshot
-from app.domain.versions import (
-    InstallmentSnapshot,
-    NewInstallment,
-    build_revised_version,
-)
-from app.errors import PlanConflict, PlanRuleError
+from app.domain.snapshots import installments_to_snapshots, plan_state
+from app.domain.versions import build_revised_version, snapshot_diff
+from app.errors import PlanConflict, PlanNotFound, PlanValidation
 from app.models import (
-    CHANGE_REVISE,
-    CHANGE_TERMINATE,
-    CHANGE_VOID,
-    INSTALLMENT_STATUS_CANCELLED,
-    INSTALLMENT_STATUS_VOIDED,
-    PLAN_STATUS_ACTIVE,
-    PLAN_STATUS_CANCELLED,
-    PLAN_STATUS_SUPERSEDED,
-    PLAN_STATUS_VOIDED,
+    INSTALLMENT_CANCELLED,
+    INSTALLMENT_PENDING,
+    INSTALLMENT_VOIDED,
+    PLAN_ACTIVE,
+    PLAN_SUPERSEDED,
+    PLAN_TERMINATED,
+    PLAN_VOIDED,
     PaymentInstallment,
     PaymentPlan,
     PlanChangeLog,
@@ -39,16 +27,11 @@ from app.models import (
 from app.services.events import emit_deposit_release_requested
 
 
-class PlanNotFound(PlanRuleError):
-    default_code = "plan_not_found"
-    default_status = 404
-
-
-@dataclass(frozen=True)
+@dataclass
 class TerminateOutcome:
     plan: PaymentPlan
     cancelled_count: int
-    rereleased_deposit_cents: int
+    deposit_cents: int
     event_id: uuid.UUID
 
 
@@ -64,35 +47,47 @@ def lock_plan(session: Session, plan_id: uuid.UUID, org_id: uuid.UUID) -> Paymen
     )
     plan = session.execute(statement).scalar_one_or_none()
     if plan is None:
-        raise PlanNotFound("payment plan " + str(plan_id) + " was not found in this organisation")
+        raise PlanNotFound("payment plan " + str(plan_id) + " was not found")
     return plan
 
 
-def live_installments(plan: PaymentPlan) -> list[PaymentInstallment]:
-    return sorted(
-        [row for row in plan.installments if row.deleted_at is None],
-        key=lambda row: int(row.seq),
+def live_installments(session: Session, plan_id: uuid.UUID) -> list[PaymentInstallment]:
+    statement = (
+        select(PaymentInstallment)
+        .where(
+            PaymentInstallment.plan_id == plan_id,
+            PaymentInstallment.deleted_at.is_(None),
+        )
+        .order_by(PaymentInstallment.seq.asc())
     )
+    return list(session.execute(statement).scalars())
 
 
-def _require_active(plan: PaymentPlan, operation: str) -> None:
-    if plan.status != PLAN_STATUS_ACTIVE:
+def _ensure_active(plan: PaymentPlan) -> None:
+    if plan.status != PLAN_ACTIVE:
         raise PlanConflict(
-            "payment plan " + str(plan.id) + " is " + plan.status + " and cannot be " + operation,
+            "payment plan " + str(plan.id) + " is " + plan.status + " and cannot be changed",
             code="plan_not_active",
         )
 
 
-def _write_change_log(
+def _deposit_cents(plan: PaymentPlan) -> int:
+    value = (plan.terms or {}).get("deposit_cents", 0)
+    try:
+        return max(int(value), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _write_log(
     session: Session,
     plan: PaymentPlan,
-    *,
     change_type: str,
     reason: str,
-    principal: Principal,
+    principal,
     before: dict,
     after: dict,
-) -> PlanChangeLog:
+) -> None:
     log = PlanChangeLog(
         org_id=plan.org_id,
         site_id=plan.site_id,
@@ -103,23 +98,21 @@ def _write_change_log(
         operator_role=principal.role,
         before_json=before,
         after_json=after,
-        created_by=principal.agent_id,
     )
     session.add(log)
     session.flush()
-    return log
 
 
 def _merged_terms(plan: PaymentPlan, payload, drafts) -> dict:
-    terms = dict(plan.terms or {})
-    terms["revision"] = {
-        "change_type": payload.change_type,
-        "from_version": int(plan.plan_version),
-        "effective_date": payload.new_terms.effective_date.isoformat(),
-        "note": payload.new_terms.note,
-        "installment_total_cents": sum(int(draft.amount_cents) for draft in drafts),
-    }
-    return terms
+    merged = dict(plan.terms or {})
+    merged["change_type"] = payload.change_type
+    merged["effective_date"] = payload.effective_date.isoformat()
+    merged["revision_reason"] = payload.reason
+    merged["installment_count"] = len(drafts)
+    merged["total_cents"] = sum(draft.amount_cents for draft in drafts)
+    if payload.terms:
+        merged.update(payload.terms)
+    return merged
 
 
 def revise_plan(
@@ -127,39 +120,25 @@ def revise_plan(
     plan_id: uuid.UUID,
     org_id: uuid.UUID,
     payload,
-    principal: Principal,
-    *,
-    today: date | None = None,
+    principal,
 ) -> PaymentPlan:
-    """Create version N+1 for a supplementary agreement.
-
-    Settled or invoiced instalments are migrated verbatim. Only instalments that
-    are still unpaid, uninvoiced and not yet overdue are replaced by the terms in
-    the request, which is exactly the part the supplementary agreement re-prices.
-    """
-    reference_day = today or date.today()
     plan = lock_plan(session, plan_id, org_id)
-    _require_active(plan, "revised")
-
-    current = [to_snapshot(row) for row in live_installments(plan)]
-    requested = [
-        NewInstallment(seq=item.seq, amount_cents=item.amount_cents, due_date=item.due_date)
-        for item in payload.new_terms.installments
-    ]
-    drafts = build_revised_version(current, requested, reference_day)
-
-    before = plan_snapshot(plan, live_installments(plan))
-    source_by_seq = {int(row.seq): row for row in live_installments(plan)}
+    _ensure_active(plan)
+    rows = live_installments(session, plan.id)
+    snapshots = installments_to_snapshots(rows)
+    today = date.today()
+    drafts = build_revised_version(snapshots, payload.new_terms, today)
+    before = plan_state(plan, rows)
 
     new_plan = PaymentPlan(
         org_id=plan.org_id,
         site_id=plan.site_id,
         contract_id=plan.contract_id,
-        plan_version=int(plan.plan_version) + 1,
-        status=PLAN_STATUS_ACTIVE,
+        plan_version=plan.plan_version + 1,
+        status=PLAN_ACTIVE,
         supersedes_id=plan.id,
         change_type=payload.change_type,
-        effective_date=payload.new_terms.effective_date,
+        effective_date=payload.effective_date,
         currency=plan.currency,
         terms=_merged_terms(plan, payload, drafts),
         created_by=principal.agent_id,
@@ -167,6 +146,7 @@ def revise_plan(
     session.add(new_plan)
     session.flush()
 
+    source_by_seq = {row.seq: row for row in rows}
     for draft in drafts:
         source = source_by_seq.get(draft.seq) if draft.carried else None
         installment = PaymentInstallment(
@@ -184,18 +164,26 @@ def revise_plan(
         new_plan.installments.append(installment)
     session.flush()
 
-    plan.status = PLAN_STATUS_SUPERSEDED
-    plan.updated_at = func.now()
+    plan.status = PLAN_SUPERSEDED
+    plan.updated_at = plan.updated_at
     session.flush()
 
-    _write_change_log(
+    after = plan_state(new_plan, new_plan.installments)
+    # The log belongs to the plan id the caller used, so the history of a
+    # plan stays readable after it becomes superseded; the new id is in after.
+    _write_log(
         session,
-        plan,
-        change_type=CHANGE_REVISE,
+        plan=plan,
+        change_type="revise",
         reason=payload.reason,
         principal=principal,
         before=before,
-        after=plan_snapshot(new_plan, new_plan.installments),
+        after={
+            **after,
+            "new_plan_id": str(new_plan.id),
+            "diff": snapshot_diff(snapshots, drafts),
+            "superseded_plan_id": str(plan.id),
+        },
     )
     return new_plan
 
@@ -205,51 +193,40 @@ def terminate_plan(
     plan_id: uuid.UUID,
     org_id: uuid.UUID,
     payload,
-    principal: Principal,
-    *,
-    today: date | None = None,
+    principal,
 ) -> TerminateOutcome:
-    """Early termination: cancel unpaid future instalments and release the deposit."""
     plan = lock_plan(session, plan_id, org_id)
-    _require_active(plan, "terminated")
+    _ensure_active(plan)
+    rows = live_installments(session, plan.id)
+    before = plan_state(plan, rows)
 
-    before = plan_snapshot(plan, live_installments(plan))
     cancelled = 0
-    for row in live_installments(plan):
-        if (
-            row.due_date > payload.termination_date
-            and int(row.received_cents or 0) == 0
-            and row.invoiced_at is None
-        ):
-            row.status = INSTALLMENT_STATUS_CANCELLED
-            cancelled += 1
+    for row in rows:
+        if row.due_date > payload.termination_date and row.received_cents == 0 and row.invoiced_at is None:
+            if row.status == INSTALLMENT_PENDING:
+                row.status = INSTALLMENT_CANCELLED
+                cancelled += 1
+    plan.status = PLAN_TERMINATED
+    plan.updated_at = plan.updated_at
 
-    plan.status = PLAN_STATUS_CANCELLED
-    plan.updated_at = func.now()
-    session.flush()
-
-    deposit_cents = int((plan.terms or {}).get("deposit_cents", 0) or 0)
+    deposit_cents = _deposit_cents(plan)
     event = emit_deposit_release_requested(
-        session,
-        plan,
-        termination_date=payload.termination_date,
-        operator_id=principal.agent_id,
-        released_deposit_cents=deposit_cents,
+        session, plan, payload.termination_date, deposit_cents, payload.reason, principal.agent_id
     )
-
-    _write_change_log(
+    after = plan_state(plan, rows)
+    _write_log(
         session,
-        plan,
-        change_type=CHANGE_TERMINATE,
+        plan=plan,
+        change_type="terminate",
         reason=payload.reason,
         principal=principal,
         before=before,
-        after=plan_snapshot(plan, live_installments(plan)),
+        after={**after, "cancelled_installments": cancelled, "deposit_cents": deposit_cents},
     )
     return TerminateOutcome(
         plan=plan,
         cancelled_count=cancelled,
-        rereleased_deposit_cents=deposit_cents,
+        deposit_cents=deposit_cents,
         event_id=event.id,
     )
 
@@ -259,44 +236,30 @@ def void_plan(
     plan_id: uuid.UUID,
     org_id: uuid.UUID,
     payload,
-    principal: Principal,
-    *,
-    today: date | None = None,
+    principal,
 ) -> PaymentPlan:
-    """Void the whole contract, but only when no money moved and no invoice exists."""
     plan = lock_plan(session, plan_id, org_id)
-    _require_active(plan, "voided")
-
-    rows = live_installments(plan)
-    settled = [
-        row
-        for row in rows
-        if int(row.received_cents or 0) > 0 or row.invoiced_at is not None
-    ]
+    _ensure_active(plan)
+    rows = live_installments(session, plan.id)
+    settled = [row for row in rows if row.received_cents > 0 or row.invoiced_at is not None]
     if settled:
+        seqs = ", ".join(str(row.seq) for row in settled)
         raise PlanConflict(
-            "payment plan "
-            + str(plan.id)
-            + " already has "
-            + str(len(settled))
-            + " settled or invoiced instalment(s) and cannot be voided",
+            "payment plan " + str(plan.id) + " has settlement records on installments " + seqs,
             code="plan_has_settlement_records",
         )
-
-    before = plan_snapshot(plan, rows)
-    plan.status = PLAN_STATUS_VOIDED
-    plan.updated_at = func.now()
+    before = plan_state(plan, rows)
     for row in rows:
-        row.status = INSTALLMENT_STATUS_VOIDED
-    session.flush()
-
-    _write_change_log(
+        row.status = INSTALLMENT_VOIDED
+    plan.status = PLAN_VOIDED
+    after = plan_state(plan, rows)
+    _write_log(
         session,
-        plan,
-        change_type=CHANGE_VOID,
+        plan=plan,
+        change_type="void",
         reason=payload.reason,
         principal=principal,
         before=before,
-        after=plan_snapshot(plan, live_installments(plan)),
+        after=after,
     )
     return plan

@@ -1,4 +1,4 @@
-"""Snapshot serialisation works on any duck-typed plan object."""
+"""Plan state serialisation used by the change log."""
 
 from __future__ import annotations
 
@@ -6,54 +6,50 @@ import uuid
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
-from app.domain.snapshots import plan_snapshot, to_snapshot
+from app.domain.snapshots import installments_to_snapshots, plan_state
 
 
-def fake_plan():
-    plan_id = uuid.uuid4()
-    rows = [
-        SimpleNamespace(
-            seq=2,
-            amount_cents=300000,
-            due_date=date(2026, 5, 1),
-            status="pending",
-            received_cents=0,
-            invoiced_at=None,
-            carried_from_id=None,
-        ),
-        SimpleNamespace(
-            seq=1,
-            amount_cents=300000,
-            due_date=date(2026, 4, 1),
-            status="received",
-            received_cents=300000,
-            invoiced_at=datetime(2026, 4, 2, 9, 30, tzinfo=timezone.utc),
-            carried_from_id=None,
-        ),
-    ]
-    plan = SimpleNamespace(
-        id=plan_id,
-        plan_version=1,
-        status="active",
+def _row(seq: int, amount: int, due: date, **kwargs):
+    defaults = {
+        "seq": seq,
+        "amount_cents": amount,
+        "due_date": due,
+        "status": "pending",
+        "received_cents": 0,
+        "invoiced_at": None,
+    }
+    defaults.update(kwargs)
+    return SimpleNamespace(**defaults)
+
+
+def _plan():
+    return SimpleNamespace(
+        id=uuid.uuid4(),
         contract_id=uuid.uuid4(),
-        effective_date=None,
-        installments=rows,
+        plan_version=2,
+        status="active",
+        currency="CNY",
     )
-    return plan
 
 
-def test_snapshot_is_json_safe_and_sorted():
-    snapshot = plan_snapshot(fake_plan())
-    assert [item["seq"] for item in snapshot["installments"]] == [1, 2]
-    assert snapshot["total_amount_cents"] == 600000
-    assert snapshot["received_total_cents"] == 300000
-    assert snapshot["installments"][0]["due_date"] == "2026-04-01"
-    assert snapshot["installments"][0]["invoiced_at"] == "2026-04-02T09:30:00+00:00"
+def test_plan_state_reports_totals() -> None:
+    rows = [_row(1, 100, date(2026, 5, 1)), _row(2, 250, date(2026, 6, 1))]
+    state = plan_state(_plan(), rows)
+    assert state["total_cents"] == 350
+    assert len(state["installments"]) == 2
+    assert state["plan_version"] == 2
 
 
-def test_to_snapshot_copies_the_fields_versioning_needs():
-    row = [item for item in fake_plan().installments if item.seq == 1][0]
-    snapshot = to_snapshot(row)
-    assert snapshot.seq == 1
-    assert snapshot.received_cents == 300000
-    assert snapshot.due_date == date(2026, 4, 1)
+def test_plan_state_serialises_dates() -> None:
+    stamp = datetime(2026, 4, 1, 9, 30, tzinfo=timezone.utc)
+    rows = [_row(1, 100, date(2026, 5, 1), invoiced_at=stamp)]
+    state = plan_state(_plan(), rows)
+    assert state["installments"][0]["due_date"] == "2026-05-01"
+    assert state["installments"][0]["invoiced_at"].startswith("2026-04-01T09:30")
+
+
+def test_snapshots_copy_money_fields() -> None:
+    rows = [_row(1, 100, date(2026, 5, 1), status="received", received_cents=100)]
+    snapshots = installments_to_snapshots(rows)
+    assert snapshots[0].received_cents == 100
+    assert snapshots[0].status == "received"

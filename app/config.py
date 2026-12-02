@@ -1,9 +1,4 @@
-"""Runtime settings.
-
-Every secret and every connection string is read from the process environment.
-A missing mandatory variable aborts start-up instead of falling back to a
-default, so a half-configured deployment can never authenticate a request.
-"""
+"""Configuration is read from the environment only."""
 
 from __future__ import annotations
 
@@ -11,31 +6,26 @@ import os
 from dataclasses import dataclass
 
 
-class SettingsError(RuntimeError):
-    """Raised when a mandatory environment variable is missing."""
-
-
-def _required(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        raise SettingsError("environment variable " + name + " is required")
-    return value
-
-
 @dataclass(frozen=True)
 class Settings:
     database_url: str
     agent_token_secret: str
+    statement_timeout_ms: int = 5000
     token_ttl_seconds: int = 300
-    statement_timeout_ms: int = 15000
 
 
 def load_settings() -> Settings:
-    ttl = os.environ.get("AGENT_TOKEN_TTL_SECONDS", "300").strip() or "300"
-    timeout_ms = os.environ.get("DB_STATEMENT_TIMEOUT_MS", "15000").strip() or "15000"
+    database_url = os.environ.get("DATABASE_URL", "").strip()
+    secret = os.environ.get("AGENT_TOKEN_SECRET", "").strip()
+    if not database_url:
+        raise RuntimeError("DATABASE_URL must be set in the environment")
+    if not secret:
+        raise RuntimeError("AGENT_TOKEN_SECRET must be set in the environment")
+    timeout = int(os.environ.get("STATEMENT_TIMEOUT_MS", "5000"))
+    ttl = int(os.environ.get("AGENT_TOKEN_TTL_SECONDS", "300"))
     return Settings(
-        database_url=_required("DATABASE_URL"),
-        agent_token_secret=_required("AGENT_TOKEN_SECRET"),
-        token_ttl_seconds=int(ttl),
-        statement_timeout_ms=int(timeout_ms),
+        database_url=database_url,
+        agent_token_secret=secret,
+        statement_timeout_ms=timeout,
+        token_ttl_seconds=ttl,
     )

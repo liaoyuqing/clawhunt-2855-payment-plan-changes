@@ -1,29 +1,33 @@
-"""Domain errors mapped to HTTP responses by the API layer."""
-
 from __future__ import annotations
 
 
 class PlanRuleError(Exception):
-    """A business rule rejected the requested change."""
+    status_code = 400
+    code = "plan_error"
 
-    default_code = "plan_rule_violation"
-    default_status = 409
-
-    def __init__(self, message: str, *, code: str | None = None, status_code: int | None = None) -> None:
+    def __init__(self, message: str) -> None:
         super().__init__(message)
         self.message = message
-        self.code = code or self.default_code
-        self.status_code = status_code or self.default_status
+
+
+class PlanNotFound(PlanRuleError):
+    status_code = 404
+    code = "payment_plan_not_found"
 
 
 class PlanConflict(PlanRuleError):
-    """The plan state does not allow the requested transition."""
+    status_code = 409
 
-    default_code = "plan_state_conflict"
+    def __init__(self, message: str, code: str = "plan_conflict") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class PlanValidation(PlanRuleError):
-    """The requested version payload is internally inconsistent."""
+    status_code = 422
+    code = "revision_terms_invalid"
 
-    default_code = "plan_terms_invalid"
-    default_status = 422
+
+class OrgMissing(PlanRuleError):
+    status_code = 400
+    code = "org_id_missing"

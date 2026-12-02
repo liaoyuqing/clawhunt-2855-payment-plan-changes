@@ -1,108 +1,140 @@
-"""Pure version arithmetic: no database, no session, no HTTP."""
+"""Version math is pure: no database, no clock other than the argument."""
 
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
 from app.domain.versions import (
     InstallmentSnapshot,
-    NewInstallment,
     build_revised_version,
-    partition_installments,
+    is_carried,
+    is_settled_or_invoiced,
+    snapshot_diff,
+    split_carried,
 )
 from app.errors import PlanValidation
 
-TODAY = date(2026, 4, 1)
+ESCROW = date(2026, 5, 1)
 
 
-def snapshot(seq, *, amount_cents=300000, due_offset=-30, status="pending", received=0, invoiced=None):
-    return InstallmentSnapshot(
-        seq=seq,
-        amount_cents=amount_cents,
-        due_date=TODAY + timedelta(days=due_offset),
-        status=status,
-        received_cents=received,
-        invoiced_at=invoiced,
-    )
+def _term(seq: int, amount: int, due: date):
+    return SimpleNamespace(seq=seq, amount_cents=amount, due_date=due)
 
 
-def test_settled_rows_are_carried_verbatim():
+def _row(seq: int, amount: int, due: date, **kwargs) -> InstallmentSnapshot:
+    kwargs.setdefault("status", "pending")
+    return InstallmentSnapshot(seq=seq, amount_cents=amount, due_date=due, **kwargs)
+
+
+def test_paid_row_is_settled() -> None:
+    assert is_settled_or_invoiced(_row(1, 100, ESCROW, received_cents=100)) is True
+
+
+def test_invoiced_row_is_settled() -> None:
+    assert is_settled_or_invoiced(_row(1, 100, ESCROW, invoiced_at=datetime.now(timezone.utc))) is True
+
+
+def test_plain_pending_row_is_not_settled() -> None:
+    assert is_settled_or_invoiced(_row(1, 100, ESCROW)) is False
+
+
+def test_overdue_row_is_carried_even_without_money() -> None:
+    row = _row(1, 100, ESCROW - timedelta(days=1))
+    assert is_carried(row, ESCROW) is True
+
+
+def test_future_row_without_money_is_recomputed() -> None:
+    row = _row(1, 100, ESCROW + timedelta(days=1))
+    assert is_carried(row, ESCROW) is False
+
+
+def test_split_separates_carried_and_recomputed_rows() -> None:
     rows = [
-        snapshot(1, due_offset=-120, status="received", received=300000),
-        snapshot(2, due_offset=30),
+        _row(1, 100, ESCROW - timedelta(days=10), received_cents=100),
+        _row(2, 100, ESCROW + timedelta(days=10)),
+        _row(3, 100, ESCROW + timedelta(days=20)),
     ]
-    drafts = build_revised_version(rows, [NewInstallment(2, 350000, TODAY + timedelta(days=45))], TODAY)
-    first = drafts[0]
-    assert first.carried is True
-    assert first.amount_cents == 300000
-    assert first.received_cents == 300000
-    assert first.status == "received"
-    assert drafts[1].carried is False
-    assert drafts[1].amount_cents == 350000
+    carried, recomputed = split_carried(rows, ESCROW)
+    assert [row.seq for row in carried] == [1]
+    assert [row.seq for row in recomputed] == [2, 3]
 
 
-def test_invoiced_rows_are_carried_even_when_unpaid():
-    invoiced = datetime(2026, 3, 20, tzinfo=timezone.utc)
-    rows = [snapshot(1, due_offset=10, invoiced=invoiced), snapshot(2, due_offset=40)]
-    drafts = build_revised_version(rows, [NewInstallment(2, 320000, TODAY + timedelta(days=40))], TODAY)
-    assert drafts[0].invoiced_at == invoiced
-    assert drafts[0].carried is True
-
-
-def test_overdue_unpaid_rows_are_carried_not_rescheduled():
-    rows = [snapshot(1, due_offset=-5), snapshot(2, due_offset=30)]
-    carried, recomputed = partition_installments(rows, TODAY)
-    assert [item.seq for item in carried] == [1]
-    assert [item.seq for item in recomputed] == [2]
-
-
-def test_settled_seq_cannot_be_recalculated():
-    rows = [snapshot(1, due_offset=-90, status="received", received=300000)]
-    with pytest.raises(PlanValidation) as error:
-        build_revised_version(rows, [NewInstallment(1, 310000, TODAY + timedelta(days=10))], TODAY)
-    assert "cannot be recalculated" in str(error.value)
-
-
-def test_new_term_in_the_past_is_rejected():
-    rows = [snapshot(1, due_offset=30)]
-    with pytest.raises(PlanValidation) as error:
-        build_revised_version(rows, [NewInstallment(1, 310000, TODAY - timedelta(days=1))], TODAY)
-    assert "cannot be added" in str(error.value)
-
-
-def test_duplicate_seq_in_new_terms_is_rejected():
-    rows = [snapshot(1, due_offset=30)]
-    terms = [
-        NewInstallment(1, 310000, TODAY + timedelta(days=10)),
-        NewInstallment(1, 310000, TODAY + timedelta(days=20)),
-    ]
-    with pytest.raises(PlanValidation) as error:
-        build_revised_version(rows, terms, TODAY)
-    assert "appears twice" in str(error.value)
-
-
-def test_result_is_ordered_by_seq():
+def test_build_copies_carried_rows_verbatim() -> None:
     rows = [
-        snapshot(5, due_offset=30),
-        snapshot(1, due_offset=-90, status="received", received=300000),
-        snapshot(3, due_offset=-10),
+        _row(1, 100, ESCROW - timedelta(days=10), received_cents=100, status="received"),
+        _row(2, 100, ESCROW + timedelta(days=10)),
     ]
+    drafts = build_revised_version(rows, [_term(2, 130, ESCROW + timedelta(days=15))], ESCROW)
+    carried = [draft for draft in drafts if draft.carried]
+    assert len(carried) == 1
+    assert carried[0].seq == 1
+    assert carried[0].amount_cents == 100
+    assert carried[0].received_cents == 100
+    assert carried[0].status == "received"
+
+
+def test_build_replaces_recomputed_rows_with_new_terms() -> None:
+    rows = [_row(1, 100, ESCROW + timedelta(days=10))]
+    drafts = build_revised_version(rows, [_term(1, 130, ESCROW + timedelta(days=12))], ESCROW)
+    assert len(drafts) == 1
+    assert drafts[0].amount_cents == 130
+    assert drafts[0].carried is False
+    assert drafts[0].status == "pending"
+
+
+def test_build_sorts_by_seq() -> None:
+    rows = [_row(1, 100, ESCROW + timedelta(days=10))]
     drafts = build_revised_version(
         rows,
-        [
-            NewInstallment(2, 300000, TODAY + timedelta(days=10)),
-            NewInstallment(5, 300000, TODAY + timedelta(days=30)),
-        ],
-        TODAY,
+        [_term(3, 50, ESCROW + timedelta(days=30)), _term(2, 60, ESCROW + timedelta(days=20))],
+        ESCROW,
     )
-    assert [draft.seq for draft in drafts] == [1, 2, 3, 5]
-    assert [draft.carried for draft in drafts] == [True, False, True, False]
+    assert [draft.seq for draft in drafts] == [2, 3]
 
 
-def test_a_version_may_not_be_empty():
-    rows = [snapshot(1, due_offset=30)]
-    with pytest.raises(PlanValidation) as error:
-        build_revised_version(rows, [], TODAY)
-    assert "at least one installment" in str(error.value)
+def test_build_rejects_new_terms_for_carried_seq() -> None:
+    rows = [_row(1, 100, ESCROW - timedelta(days=5), received_cents=100)]
+    with pytest.raises(PlanValidation) as excinfo:
+        build_revised_version(rows, [_term(1, 120, ESCROW + timedelta(days=5))], ESCROW)
+    assert excinfo.value.status_code == 422
+
+
+def test_build_rejects_past_due_date() -> None:
+    rows = [_row(1, 100, ESCROW + timedelta(days=30))]
+    with pytest.raises(PlanValidation):
+        build_revised_version(rows, [_term(1, 100, ESCROW - timedelta(days=1))], ESCROW)
+
+
+def test_build_rejects_non_positive_amount() -> None:
+    rows = [_row(1, 100, ESCROW + timedelta(days=30))]
+    with pytest.raises(PlanValidation):
+        build_revised_version(rows, [_term(1, -1, ESCROW + timedelta(days=30))], ESCROW)
+
+
+def test_build_rejects_duplicate_terms() -> None:
+    rows = [_row(1, 100, ESCROW + timedelta(days=30))]
+    with pytest.raises(PlanValidation):
+        build_revised_version(
+            rows,
+            [_term(2, 10, ESCROW + timedelta(days=31)), _term(2, 20, ESCROW + timedelta(days=32))],
+            ESCROW,
+        )
+
+
+def test_diff_reports_added_removed_and_changed() -> None:
+    before = [_row(1, 100, ESCROW), _row(2, 100, ESCROW)]
+    after_rows = [_row(1, 150, ESCROW + timedelta(days=5)), _row(3, 100, ESCROW)]
+    from app.domain.versions import VersionDraft
+
+    after = [
+        VersionDraft(seq=1, amount_cents=150, due_date=ESCROW + timedelta(days=5), status="pending", received_cents=0, invoiced_at=None, carried=False),
+        VersionDraft(seq=3, amount_cents=100, due_date=ESCROW, status="pending", received_cents=0, invoiced_at=None, carried=False),
+    ]
+    diff = snapshot_diff(before, after)
+    assert diff["added_seqs"] == [3]
+    assert diff["removed_seqs"] == [2]
+    assert diff["changed"][0]["seq"] == 1
+    assert diff["changed"][0]["fields"]["amount_cents"] == {"from": 100, "to": 150}

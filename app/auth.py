@@ -1,10 +1,4 @@
-"""Signed agent tokens and role based access control.
-
-A token has the shape agent_id.role.issued_at.signature where the signature is
-the hex HMAC-SHA256 of "agent_id|role|issued_at" keyed with AGENT_TOKEN_SECRET.
-Plain role headers are deliberately not accepted: the role is covered by the
-signature, so a caller cannot escalate by editing a header.
-"""
+"""Signed agent tokens and role checks."""
 
 from __future__ import annotations
 
@@ -13,81 +7,66 @@ import hmac
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from fastapi import Depends, Header, HTTPException, Request
 
-ROLE_FINANCE = "finance"
-ROLE_OPS_SUPERVISOR = "ops_supervisor"
-ROLE_CONSULTANT = "consultant"
-
-WRITE_ROLES = (ROLE_FINANCE, ROLE_OPS_SUPERVISOR)
-READ_ROLES = (ROLE_FINANCE, ROLE_OPS_SUPERVISOR, ROLE_CONSULTANT)
-ALL_ROLES = READ_ROLES
-
-
-class AuthError(Exception):
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
-        self.message = message
+WRITE_ROLES = ("finance", "ops_supervisor")
+READ_ROLES = ("finance", "ops_supervisor", "consultant")
 
 
 @dataclass(frozen=True)
 class Principal:
-    agent_id: str
+    agent_id: uuid.UUID
     role: str
 
-    @property
-    def can_write(self) -> bool:
-        return self.role in WRITE_ROLES
+
+def sign_token(secret: str, agent_id: str, role: str, ts: int) -> str:
+    payload = agent_id + "|" + role + "|" + str(ts)
+    digest = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return agent_id + "." + role + "." + str(ts) + "." + digest
 
 
-def sign_token(secret: str, agent_id: str, role: str, issued_at: int | str) -> str:
-    message = (agent_id + "|" + role + "|" + str(issued_at)).encode("utf-8")
-    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
-
-
-def parse_agent_token(
-    raw: str,
-    secret: str,
-    *,
-    now: int | None = None,
-    ttl_seconds: int = 300,
-) -> Principal:
-    parts = raw.split(".")
+def parse_token(secret: str, token: str, ttl_seconds: int) -> Principal:
+    parts = token.split(".")
     if len(parts) != 4:
-        raise AuthError("token must have four dot separated segments")
-    agent_id, role, issued_at, signature = parts
-    if not agent_id or len(agent_id) > 64:
-        raise AuthError("token agent id is missing or too long")
-    if role not in ALL_ROLES:
-        raise AuthError("token role is not recognised")
-    if not issued_at.isdigit():
-        raise AuthError("token issue time is not a unix timestamp")
-    expected = sign_token(secret, agent_id, role, issued_at)
+        raise ValueError("token must have four dot separated parts")
+    agent_raw, role, ts_raw, signature = parts
+    try:
+        agent_id = uuid.UUID(agent_raw)
+        ts = int(ts_raw)
+    except ValueError as exc:
+        raise ValueError("agent id or timestamp is not valid") from exc
+    if abs(time.time() - ts) > ttl_seconds:
+        raise ValueError("token is expired")
+    expected = hmac.new(
+        secret.encode("utf-8"),
+        (agent_raw + "|" + role + "|" + ts_raw).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
     if not hmac.compare_digest(expected, signature):
-        raise AuthError("token signature does not verify")
-    reference = int(time.time()) if now is None else int(now)
-    if abs(reference - int(issued_at)) > ttl_seconds:
-        raise AuthError("token is outside the accepted clock window")
+        raise ValueError("signature mismatch")
+    if role not in READ_ROLES:
+        raise ValueError("unknown role")
     return Principal(agent_id=agent_id, role=role)
 
 
-def get_principal(request: Request, x_agent_token: str | None = Header(default=None)) -> Principal:
+def get_principal(
+    request: Request,
+    x_agent_token: str | None = Header(default=None, alias="X-Agent-Token"),
+) -> Principal:
     settings = request.app.state.settings
     if not x_agent_token:
         raise HTTPException(
             status_code=401,
-            detail={"code": "token_required", "message": "X-Agent-Token header is required"},
+            detail={"code": "token_missing", "message": "X-Agent-Token header is required"},
         )
     try:
-        return parse_agent_token(
-            x_agent_token,
-            settings.agent_token_secret,
-            ttl_seconds=settings.token_ttl_seconds,
-        )
-    except AuthError as exc:
+        return parse_token(settings.agent_token_secret, x_agent_token, settings.token_ttl_seconds)
+    except ValueError as exc:
         raise HTTPException(
-            status_code=401, detail={"code": "token_invalid", "message": exc.message}
+            status_code=401,
+            detail={"code": "token_invalid", "message": str(exc)},
         ) from exc
 
 
@@ -109,16 +88,19 @@ def require_roles(*roles: str):
     return dependency
 
 
-def get_org_id(x_org_id: str | None = Header(default=None)) -> uuid.UUID:
+def get_org_id(
+    request: Request,
+    x_org_id: str | None = Header(default=None, alias="X-Org-Id"),
+) -> uuid.UUID:
     if not x_org_id:
         raise HTTPException(
             status_code=400,
-            detail={"code": "org_header_required", "message": "X-Org-Id header is required"},
+            detail={"code": "org_id_missing", "message": "X-Org-Id header is required"},
         )
     try:
         return uuid.UUID(x_org_id)
-    except (ValueError, AttributeError) as exc:
+    except ValueError as exc:
         raise HTTPException(
             status_code=400,
-            detail={"code": "org_header_invalid", "message": "X-Org-Id must be a uuid"},
+            detail={"code": "org_id_invalid", "message": "X-Org-Id is not a UUID"},
         ) from exc
