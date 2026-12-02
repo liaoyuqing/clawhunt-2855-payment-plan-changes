@@ -24,7 +24,8 @@ app/
   services/events.py      事务性 outbox
   api/finance.py          三个写接口 + 三个只读接口
 alembic/versions/0001_payment_plan_change_versioning.py  初始迁移（可升降）
-tests/                    真 PostgreSQL 16 用例（46 条，含 HTTP 层）
+alembic/versions/0002_plan_change_diff.py                 变更日志新增 diff_json（可升降）
+tests/                    真 PostgreSQL 16 用例（50 条，含 HTTP 层）
 tests/offline/            无库纯函数与校验用例（24 条）
 scripts/record_checks.py  逐条执行命令并把真实输出写入 docs/checks/
 docs/checks/              机器可读证据（含 exit_code 与末行）
@@ -51,7 +52,7 @@ alembic upgrade head
 alembic check
 ```
 
-预期：`alembic upgrade head` 后四张表建立（末行 `Running upgrade  -> 0001_payment_plan`）；
+预期：`alembic upgrade head` 依次执行 0001 与 0002（末行 `Running upgrade 0001_payment_plan -> 0002_plan_change_diff`）；
 `alembic check` 末行 `No new upgrade operations detected.`。
 
 回滚：`alembic downgrade base` 删除全部对象（四张表与七个索引），可再次 upgrade 回到 head。
@@ -68,7 +69,7 @@ uvicorn app.main:create_app --factory
 
 ```
 pytest tests/offline -q     # 24 passed，不需要数据库
-pytest tests -q             # 70 passed，需要 DATABASE_URL 指向真实 PostgreSQL 16
+pytest tests -q             # 74 passed，需要 DATABASE_URL 指向真实 PostgreSQL 16
 ```
 
 fixture 先跑一次 `alembic upgrade head`，每个用例前 TRUNCATE 四张表，用例之间互不残留；
@@ -120,6 +121,21 @@ fixture 先跑一次 `alembic upgrade head`，每个用例前 TRUNCATE 四张表
 3. 其余「未到期且未收款」的分期必须由 `new_terms` 重算；
    seq 命中已到账/已开票行、到期日早于今天、金额非正数都返回 422。
 4. 旧计划置 `superseded`；`plan_change_logs` 记在旧计划 id 上，`after_json.new_plan_id` 指向新版本。
+5. 每条日志同时写 `diff_json`（由 `domain/snapshots.py` 的 `diff_states` 计算）：`plan.changed` 只列真正变化的计划字段，`installments.added/removed/changed` 给出期次增减与逐字段变化，未变化的期次不会出现。
+
+`diff_json` 形如：
+
+```
+{
+  "plan": {"changed": {"plan_version": {"from": 1, "to": 2},
+                       "total_cents": {"from": 400000, "to": 560000}}},
+  "installments": {
+    "added": [5],
+    "removed": [],
+    "changed": [{"seq": 3, "fields": {"amount_cents": {"from": 100000, "to": 120000}}}]
+  }
+}
+```
 
 ### terminate
 
@@ -151,10 +167,10 @@ fixture 先跑一次 `alembic upgrade head`，每个用例前 TRUNCATE 四张表
 
 | AC | 落点 | 用例 |
 | --- | --- | --- |
-| 1. 扩租生成 v2，已到账分期金额与状态不变 | `services/payment_plans.py` revise 分支 + `domain/versions.py` | `tests/test_revise.py`（16 条） |
-| 2. 有到账记录时作废返回 409 | `services/payment_plans.py` void 分支 | `tests/test_void.py`（8 条） |
+| 1. 扩租生成 v2，已到账分期金额与状态不变 | `services/payment_plans.py` revise 分支 + `domain/versions.py` | `tests/test_revise.py`（18 条） |
+| 2. 有到账记录时作废返回 409 | `services/payment_plans.py` void 分支 | `tests/test_void.py`（9 条） |
 | 3. 招商顾问调任一变更接口 403 | `auth.py` require_roles | `tests/test_auth.py`（11 条，含三条 consultant 节点） |
-| 4. 退租后未收分期 cancelled + 1 条事件 | terminate 分支 + `services/events.py` | `tests/test_terminate.py`（8 条） |
+| 4. 退租后未收分期 cancelled + 1 条事件 | terminate 分支 + `services/events.py` | `tests/test_terminate.py`（9 条） |
 
 ## 证据
 

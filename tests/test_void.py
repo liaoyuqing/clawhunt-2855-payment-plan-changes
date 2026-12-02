@@ -26,6 +26,24 @@ def _rows(session, plan_id):
     return session.query(PaymentInstallment).filter(PaymentInstallment.plan_id == plan_id).all()
 
 
+def test_void_logs_diff_of_status_change(session):
+    plan = seed_plan(
+        session,
+        installments=[
+            {"seq": 1, "amount_cents": 100000, "due_date": TODAY + timedelta(days=10)},
+            {"seq": 2, "amount_cents": 100000, "due_date": TODAY + timedelta(days=40)},
+        ],
+    )
+    _void(session, plan.id)
+    session.commit()
+    log = session.query(PlanChangeLog).filter(PlanChangeLog.plan_id == plan.id).one()
+    diff = log.diff_json
+    assert diff["plan"]["changed"]["status"]["to"] == "voided"
+    changed = {item["seq"]: item["fields"] for item in diff["installments"]["changed"]}
+    assert changed[1]["status"] == {"from": "pending", "to": "voided"}
+    assert changed[2]["status"] == {"from": "pending", "to": "voided"}
+
+
 def test_void_without_payments_succeeds(session):
     plan = seed_plan(
         session,

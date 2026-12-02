@@ -39,6 +39,18 @@ def plan_id_org(session, plan_id) -> uuid.UUID:
     return session.get(PaymentPlan, plan_id).org_id
 
 
+def test_terminate_logs_diff_for_cancelled_rows(session):
+    plan = seed_plan(session)
+    _terminate(session, plan.id)
+    session.commit()
+    log = session.query(PlanChangeLog).filter(PlanChangeLog.plan_id == plan.id).one()
+    diff = log.diff_json
+    assert diff["plan"]["changed"]["status"] == {"from": "active", "to": "terminated"}
+    changed = {item["seq"]: item["fields"] for item in diff["installments"]["changed"]}
+    assert changed[4]["status"] == {"from": INSTALLMENT_PENDING, "to": INSTALLMENT_CANCELLED}
+    assert 3 not in changed
+
+
 def _rows(session, plan_id):
     session.expire_all()
     return {

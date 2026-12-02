@@ -9,7 +9,7 @@ from datetime import date
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.domain.snapshots import installments_to_snapshots, plan_state
+from app.domain.snapshots import diff_states, installments_to_snapshots, plan_state
 from app.domain.versions import build_revised_version, snapshot_diff
 from app.errors import PlanConflict, PlanNotFound, PlanValidation
 from app.models import (
@@ -88,6 +88,7 @@ def _write_log(
     before: dict,
     after: dict,
 ) -> None:
+    diff = diff_states(before, after)
     log = PlanChangeLog(
         org_id=plan.org_id,
         site_id=plan.site_id,
@@ -98,6 +99,7 @@ def _write_log(
         operator_role=principal.role,
         before_json=before,
         after_json=after,
+        diff_json=diff,
     )
     session.add(log)
     session.flush()

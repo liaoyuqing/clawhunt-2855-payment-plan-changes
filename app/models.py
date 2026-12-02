@@ -113,6 +113,7 @@ class PlanChangeLog(TimestampMixin, Base):
     operator_role: Mapped[str] = mapped_column(String(32), nullable=False)
     before_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     after_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    diff_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
 
 
 class OutboundEvent(TimestampMixin, Base):

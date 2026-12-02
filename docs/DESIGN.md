@@ -41,8 +41,18 @@
 好处有两个：版本规则可以用 24 条无库用例覆盖（`tests/offline`），以及 revise 的
 「哪些行保留、哪些行重算」可以在没有数据库的环境里被审计。
 
+## 变更日志为什么要 diff_json
+
+需求要求每次变更记录「变更类型、原因、操作人、前后差异 JSON」。只存 before/after 两份完整快照
+虽然信息量大，但验收方与下游审计工具需要自己再算一遍差异，且容易漏掉「新增/删除的期次」。
+因此 `domain/snapshots.py` 增加纯函数 `diff_states(before, after)`，输出固定的三分区结构：
+`plan.changed`、`installments.added`、`installments.removed`、`installments.changed`，
+未变化的键与期次不出现；三个写路径（revise / terminate / void）在写日志时都调用它并存入
+`diff_json`。结构固定（空分区也保留键名），便于机器断言与前端直接渲染。
+
 ## 迁移可逆
 
-`0001_payment_plan_change_versioning` 的 downgrade 按依赖反序删表与索引，
-`alembic downgrade base` 后库为空，再次 `upgrade head` 可完整重建；
+`0001_payment_plan_change_versioning` 的 downgrade 按依赖反序删表与索引；
+`0002_plan_change_diff` 只增加 `plan_change_logs.diff_json`（先带 server_default 回填存量行，再撤掉默认值），
+downgrade 对应删列。`alembic downgrade base` 后库为空，再次 `upgrade head` 可完整重建；
 `alembic check` 确认模型与迁移无漂移（见 `docs/checks/alembic-check.log`）。

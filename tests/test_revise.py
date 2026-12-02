@@ -146,6 +146,42 @@ def test_revision_can_reschedule_overdue_installment_when_named(session):
     assert rows[1].due_date == TODAY + timedelta(days=15)
 
 
+def test_revision_logs_structured_diff(session):
+    plan = seed_plan(session)
+    new_plan = _revise(session, plan.id, revise_payload())
+    session.commit()
+    log = session.query(PlanChangeLog).filter(PlanChangeLog.plan_id == plan.id).one()
+    diff = log.diff_json
+    assert diff["plan"]["changed"]["plan_version"] == {"from": 1, "to": 2}
+    assert diff["plan"]["changed"]["total_cents"] == {"from": 400000, "to": 560000}
+    assert diff["installments"]["added"] == [5]
+    assert diff["installments"]["removed"] == []
+    changed = {item["seq"]: item["fields"] for item in diff["installments"]["changed"]}
+    assert changed[3]["amount_cents"] == {"from": 100000, "to": 120000}
+    assert changed[4]["amount_cents"] == {"from": 100000, "to": 120000}
+    assert 1 not in changed
+    assert 2 not in changed
+
+
+def test_diff_omits_rows_that_did_not_change(session):
+    plan = seed_plan(session)
+    _revise(
+        session,
+        plan.id,
+        revise_payload(
+            [
+                {"seq": 3, "amount_cents": 120000, "due_date": (TODAY + timedelta(days=30)).isoformat()},
+                {"seq": 4, "amount_cents": 100000, "due_date": (TODAY + timedelta(days=60)).isoformat()},
+            ]
+        ),
+    )
+    session.commit()
+    log = session.query(PlanChangeLog).filter(PlanChangeLog.plan_id == plan.id).one()
+    changed = [item["seq"] for item in log.diff_json["installments"]["changed"]]
+    assert changed == [3]
+    assert log.diff_json["installments"]["added"] == []
+
+
 def test_revision_writes_change_log(session):
     plan = seed_plan(session)
     new_plan = _revise(session, plan.id, revise_payload())
