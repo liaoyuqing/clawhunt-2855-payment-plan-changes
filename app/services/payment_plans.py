@@ -165,7 +165,6 @@ def revise_plan(
     session.flush()
 
     plan.status = PLAN_SUPERSEDED
-    plan.updated_at = plan.updated_at
     session.flush()
 
     after = plan_state(new_plan, new_plan.installments)
@@ -207,7 +206,6 @@ def terminate_plan(
                 row.status = INSTALLMENT_CANCELLED
                 cancelled += 1
     plan.status = PLAN_TERMINATED
-    plan.updated_at = plan.updated_at
 
     deposit_cents = _deposit_cents(plan)
     event = emit_deposit_release_requested(

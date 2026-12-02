@@ -1,13 +1,13 @@
 command: python -m alembic upgrade head
 cwd: <repo>
-started_at: 2026-12-02T21:55:48+0800
+started_at: 2026-12-02T23:12:34+0800
 exit_code: 0
 ------------------------------------------------------------------------
 
 --- stderr ---
 INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
 INFO  [alembic.runtime.migration] Will assume transactional DDL.
-INFO  [alembic.runtime.migration] Running upgrade  -> 0001_payment_plan, Initial schema: payment plans, installments, change log and outbox.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001_payment_plan, payment plan versions, installments, change log and outbox
 ------------------------------------------------------------------------
-last_line: INFO  [alembic.runtime.migration] Running upgrade  -> 0001_payment_plan, Initial schema: payment plans, installments, change log and outbox.
+last_line: INFO  [alembic.runtime.migration] Running upgrade  -> 0001_payment_plan, payment plan versions, installments, change log and outbox
 EXIT_CODE=0

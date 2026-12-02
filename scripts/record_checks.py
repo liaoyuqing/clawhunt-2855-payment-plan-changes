@@ -25,17 +25,17 @@ CHECKS = ROOT / "docs" / "checks"
 SEPARATOR = "-" * 72
 
 AC_SELECTIONS = [
-    ("AC1", ["tests/db/test_revise.py"]),
-    ("AC2", ["tests/db/test_void.py"]),
+    ("AC1", ["tests/test_revise.py"]),
+    ("AC2", ["tests/test_void.py"]),
     (
         "AC3",
         [
-            "tests/db/test_auth.py::test_consultant_cannot_revise",
-            "tests/db/test_auth.py::test_consultant_cannot_terminate",
-            "tests/db/test_auth.py::test_consultant_cannot_void",
+            "tests/test_auth.py::test_consultant_is_forbidden_on_revise",
+            "tests/test_auth.py::test_consultant_is_forbidden_on_terminate",
+            "tests/test_auth.py::test_consultant_is_forbidden_on_void",
         ],
     ),
-    ("AC4", ["tests/db/test_terminate.py"]),
+    ("AC4", ["tests/test_terminate.py"]),
 ]
 
 
@@ -112,7 +112,7 @@ def main() -> int:
     failures += record("alembic-downgrade", [python, "-m", "alembic", "downgrade", "base"]).returncode != 0
     failures += record("alembic-upgrade", [python, "-m", "alembic", "upgrade", "head"]).returncode != 0
     failures += record("alembic-check", [python, "-m", "alembic", "check"]).returncode != 0
-    failures += record("pytest-full", [python, "-m", "pytest", "tests/db", "-o", "addopts=", "-q"]).returncode != 0
+    failures += record("pytest-full", [python, "-m", "pytest", "tests", "--ignore=tests/offline", "-o", "addopts=", "-q"]).returncode != 0
     failures += record("pytest-offline", [python, "-m", "pytest", "tests/offline", "-o", "addopts=", "-q"]).returncode != 0
 
     ac_lines = [

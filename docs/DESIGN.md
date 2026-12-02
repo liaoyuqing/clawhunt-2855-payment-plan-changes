@@ -6,7 +6,7 @@
 旧行只把 `status` 从 `active` 改成 `superseded`，其余字段不动。这样任何对账、审计或
 争议都能回到变更发生时的金额与到期日，不需要从日志反推。
 
-`(contract_id, plan_version)` 唯一约束防止同一合同出现两个同号版本；并发改版时
+`(contract_id, plan_version)` 唯一约束防止同一合同出现两个同号版本；变更日志写在被改版的旧计划id上，新版本id放在 after_json。并发改版时
 `SELECT ... FOR UPDATE` 锁住当前 active 计划行，第二个请求会看到 `superseded` 并得到 409。
 
 ## 三类分期的判定口径
@@ -37,7 +37,7 @@
 ## 纯函数边界
 
 `domain/versions.py` 只接收不可变快照与日期，返回新版本的分期草稿，不接触 session。
-好处有两个：版本规则可以用 15 条无库用例覆盖（`tests/offline`），以及 revise 的
+好处有两个：版本规则可以用 22 条无库用例覆盖（`tests/offline`），以及 revise 的
 「哪些行保留、哪些行重算」可以在没有数据库的环境里被审计。
 
 ## 迁移可逆
